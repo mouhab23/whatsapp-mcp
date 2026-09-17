@@ -20,11 +20,12 @@ Manage WhatsApp Business templates and send messages from **Claude, ChatGPT, Cur
 | `list_templates` | List templates with optional filters (status, category, name) |
 | `get_template_detail` | Get full details of a template by ID |
 | `check_template_status` | Quick status check for a template |
+| `get_template_analytics` | Daily sent/delivered/read/clicked per template, with the bucket timezone Meta actually used |
 | `delete_template` | Delete a template by name |
 | `send_template_message` | Send an approved template to a phone number |
 | `send_bulk_template_messages` | Send an approved template to multiple phone numbers |
 
-**8 tools** covering the full template lifecycle: create → validate → approve → send.
+**9 tools** covering the full template lifecycle: create → validate → approve → send → measure.
 
 ## Quick Start
 
@@ -293,7 +294,7 @@ whatsapp-mcp/
 │   ├── config.py            # Environment config loader
 │   ├── meta_api.py          # Async Meta Graph API client
 │   ├── middleware.py         # ASGI middleware for per-request credentials
-│   ├── server.py            # MCP server with 8 tools
+│   ├── server.py            # MCP server with 9 tools
 │   ├── models/              # Pydantic data models
 │   │   ├── body.py          # Body component
 │   │   ├── header.py        # Header component (text/image/video/document)

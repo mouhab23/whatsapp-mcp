@@ -184,3 +184,108 @@ class TestMetaAPIRequests:
         assert exc_info.value.code == 190
         assert "Invalid token" in str(exc_info.value)
         await api.close()
+
+
+class TestTemplateAnalytics:
+    """template_analytics request shape and response passthrough."""
+
+    @pytest.mark.asyncio
+    async def test_get_template_analytics_request_shape(self, api):
+        captured = {}
+
+        mock_response = {
+            "data": [
+                {
+                    "granularity": "DAILY",
+                    "product_type": "cloud_api",
+                    "data_points": [
+                        {
+                            "template_id": "1380408414257020",
+                            "start": 1789516800,
+                            "end": 1789603200,
+                            "sent": 12,
+                            "delivered": 11,
+                            "read": 7,
+                            "clicked": [
+                                {"type": "quick_reply_button", "count": 2},
+                            ],
+                        }
+                    ],
+                }
+            ]
+        }
+
+        async def mock_handler(request: httpx.Request):
+            captured["url"] = str(request.url)
+            captured["params"] = dict(request.url.params)
+            return httpx.Response(200, json=mock_response)
+
+        api._client = httpx.AsyncClient(transport=httpx.MockTransport(mock_handler))
+        result = await api.get_template_analytics(
+            template_ids=["1380408414257020"],
+            start=1789516800,
+            end=1789603200,
+        )
+
+        assert "123456/template_analytics" in captured["url"]
+        assert captured["params"]["granularity"] == "DAILY"
+        assert captured["params"]["start"] == "1789516800"
+        assert captured["params"]["end"] == "1789603200"
+        # Meta requires the bracketed, single-quoted list form on this edge.
+        assert captured["params"]["template_ids"] == "['1380408414257020']"
+        assert captured["params"]["metric_types"] == (
+            "['SENT','DELIVERED','READ','CLICKED']"
+        )
+        assert result["data"][0]["data_points"][0]["sent"] == 12
+
+    @pytest.mark.asyncio
+    async def test_get_template_analytics_honours_metric_types(self, api):
+        captured = {}
+
+        async def mock_handler(request: httpx.Request):
+            captured["params"] = dict(request.url.params)
+            return httpx.Response(200, json={"data": []})
+
+        api._client = httpx.AsyncClient(transport=httpx.MockTransport(mock_handler))
+        await api.get_template_analytics(
+            template_ids=["a", "b"],
+            start=1,
+            end=2,
+            metric_types=["sent", "read"],
+        )
+
+        assert captured["params"]["metric_types"] == "['SENT','READ']"
+        assert captured["params"]["template_ids"] == "['a','b']"
+
+    @pytest.mark.asyncio
+    async def test_get_template_analytics_surfaces_meta_error(self, api):
+        async def mock_handler(request: httpx.Request):
+            return httpx.Response(
+                400,
+                json={"error": {"message": "analytics not enabled", "code": 100}},
+            )
+
+        api._client = httpx.AsyncClient(transport=httpx.MockTransport(mock_handler))
+        with pytest.raises(MetaAPIError) as exc:
+            await api.get_template_analytics(
+                template_ids=["x"], start=1, end=2
+            )
+        assert exc.value.code == 100
+
+    @pytest.mark.asyncio
+    async def test_get_waba_info(self, api):
+        captured = {}
+
+        async def mock_handler(request: httpx.Request):
+            captured["url"] = str(request.url)
+            captured["params"] = dict(request.url.params)
+            return httpx.Response(
+                200, json={"id": "123456", "timezone_id": "1", "name": "Dreevo"}
+            )
+
+        api._client = httpx.AsyncClient(transport=httpx.MockTransport(mock_handler))
+        result = await api.get_waba_info()
+
+        assert "v24.0/123456" in captured["url"]
+        assert "timezone_id" in captured["params"]["fields"]
+        assert result["timezone_id"] == "1"

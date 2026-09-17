@@ -6,10 +6,15 @@ import json
 
 import pytest
 
+from whatsapp_mcp.meta_api import MetaAPIError
 from whatsapp_mcp.server import (
+    _bucket_alignment,
     _build_template_payload,
+    _clicked_total,
+    _format_error,
     _normalize_components,
     _normalize_phone,
+    _utc_midnight_ts,
     mcp,
 )
 
@@ -78,6 +83,7 @@ class TestToolRegistration:
             "list_templates",
             "get_template_detail",
             "check_template_status",
+            "get_template_analytics",
             "delete_template",
             "send_template_message",
             "send_bulk_template_messages",
@@ -85,4 +91,114 @@ class TestToolRegistration:
         assert sorted(tools) == sorted(expected)
 
     def test_tool_count(self):
-        assert len(mcp._tool_manager._tools) == 8
+        assert len(mcp._tool_manager._tools) == 9
+
+
+class TestAnalyticsHelpers:
+    """The bucket-timezone and click-count helpers behind get_template_analytics."""
+
+    def test_utc_midnight_ts(self):
+        # 2026-09-16T00:00:00Z
+        assert _utc_midnight_ts("2026-09-16") == 1789516800
+
+    def test_alignment_detects_utc(self):
+        starts = [_utc_midnight_ts("2026-09-15"), _utc_midnight_ts("2026-09-16")]
+        result = _bucket_alignment(starts)
+        assert result["determinable"] is True
+        assert result["is_utc"] is True
+        assert result["utc_offset_seconds"] == 0
+        assert result["bucket_timezone"] == "UTC+00:00"
+
+    def test_alignment_detects_positive_offset(self):
+        """A UTC+4 WABA opens its day at 20:00 UTC the previous calendar day."""
+        starts = [_utc_midnight_ts("2026-09-16") - 4 * 3600]
+        result = _bucket_alignment(starts)
+        assert result["is_utc"] is False
+        assert result["utc_offset_seconds"] == 14400
+        assert result["bucket_timezone"] == "UTC+04:00"
+
+    def test_alignment_detects_negative_offset(self):
+        """A UTC-5 WABA must not be reported as UTC+19."""
+        starts = [_utc_midnight_ts("2026-09-16") + 5 * 3600]
+        result = _bucket_alignment(starts)
+        assert result["utc_offset_seconds"] == -18000
+        assert result["bucket_timezone"] == "UTC-05:00"
+
+    def test_alignment_detects_half_hour_offset(self):
+        starts = [_utc_midnight_ts("2026-09-16") - 5 * 3600 - 1800]
+        result = _bucket_alignment(starts)
+        assert result["utc_offset_seconds"] == 19800
+        assert result["bucket_timezone"] == "UTC+05:30"
+
+    def test_alignment_undeterminable_when_empty(self):
+        result = _bucket_alignment([])
+        assert result["determinable"] is False
+
+    def test_alignment_undeterminable_when_inconsistent(self):
+        starts = [
+            _utc_midnight_ts("2026-09-16"),
+            _utc_midnight_ts("2026-09-16") - 4 * 3600,
+        ]
+        result = _bucket_alignment(starts)
+        assert result["determinable"] is False
+        assert result["observed_offsets_seconds"] == [0, 72000]
+
+    def test_clicked_total_sums_button_breakdown(self):
+        point = {"clicked": [{"count": 3}, {"count": 4}]}
+        assert _clicked_total(point) == 7
+
+    def test_clicked_total_absent_stays_none(self):
+        """Not measured must not collapse to a measured zero."""
+        assert _clicked_total({"sent": 5}) is None
+
+    def test_clicked_total_empty_list_is_zero(self):
+        assert _clicked_total({"clicked": []}) == 0
+
+    def test_clicked_total_accepts_scalar(self):
+        assert _clicked_total({"clicked": 9}) == 9
+
+
+class TestErrorFormatting:
+    """Meta hides the real cause outside `message`; _format_error must surface it."""
+
+    def test_prefers_error_user_msg_over_generic_message(self):
+        """Regression: subcode 4182004 read as 'An unknown error occurred'."""
+        e = MetaAPIError(
+            message="An unknown error occurred",
+            code=1,
+            raw={
+                "error": {
+                    "message": "An unknown error occurred",
+                    "code": 1,
+                    "error_subcode": 4182004,
+                    "error_user_msg": (
+                        "Template Insights have not been enabled for this "
+                        "WhatsApp Business Account."
+                    ),
+                }
+            },
+        )
+        out = _format_error(e)
+        assert "Template Insights have not been enabled" in out
+        assert "[Meta Error 1/4182004]" in out
+        assert "An unknown error occurred" not in out
+
+    def test_falls_back_to_error_data(self):
+        e = MetaAPIError(
+            message="An unknown error occurred",
+            code=1,
+            raw={"error": {"code": 1, "error_data": "the specific reason"}},
+        )
+        assert "the specific reason" in _format_error(e)
+
+    def test_falls_back_to_message_when_no_detail(self):
+        e = MetaAPIError(message="Rate limit hit", code=130, raw={"error": {"code": 130}})
+        out = _format_error(e)
+        assert out == "[Meta Error 130] Rate limit hit"
+
+    def test_handles_missing_raw(self):
+        e = MetaAPIError(message="boom", code=None, raw=None)
+        assert _format_error(e) == "boom"
+
+    def test_non_meta_exception_passthrough(self):
+        assert _format_error(ValueError("plain")) == "plain"

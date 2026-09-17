@@ -196,6 +196,63 @@ class MetaAPI:
         data = await self._request("GET", url, params=params)
         return data
 
+    async def get_template_analytics(
+        self,
+        template_ids: list[str],
+        start: int,
+        end: int,
+        granularity: str = "DAILY",
+        metric_types: list[str] | None = None,
+    ) -> dict:
+        """
+        Get per-template delivery metrics.
+
+        GET /{waba_id}/template_analytics
+
+        `start` and `end` are Unix timestamps in seconds; `end` is exclusive.
+        Meta aligns the returned buckets to the WABA's own analytics timezone,
+        NOT to the boundaries passed here, so a caller that reports UTC days
+        must check each data point's own `start` before trusting its date.
+        `get_waba_info` returns the configured `timezone_id`.
+
+        Returns {data: [{granularity, product_type, data_points: [...]}], ...}
+        """
+        url = f"{self._base}{self.waba_id}/template_analytics"
+        metrics = metric_types or ["SENT", "DELIVERED", "READ", "CLICKED"]
+
+        # Meta documents metric_types/template_ids as bracketed, single-quoted
+        # lists — repeated params and bare comma lists are both rejected on
+        # this edge, so the literal string form is built here and httpx
+        # percent-encodes it unchanged.
+        params: dict[str, Any] = {
+            "start": start,
+            "end": end,
+            "granularity": granularity.upper(),
+            "metric_types": "[" + ",".join(f"'{m.upper()}'" for m in metrics) + "]",
+            "template_ids": "[" + ",".join(f"'{t}'" for t in template_ids) + "]",
+        }
+
+        logger.info(
+            f"Fetching template analytics: templates={template_ids}, "
+            f"start={start}, end={end}, granularity={granularity}"
+        )
+        data = await self._request("GET", url, params=params)
+        return data
+
+    async def get_waba_info(self) -> dict:
+        """
+        Get the WhatsApp Business Account's own fields.
+
+        GET /{waba_id}
+
+        `timezone_id` is the field template_analytics aligns its day buckets
+        to; it is a Meta timezone enum, not an IANA name.
+        """
+        url = f"{self._base}{self.waba_id}"
+        params = {"fields": "id,name,timezone_id,currency"}
+        data = await self._request("GET", url, params=params)
+        return data
+
     async def delete_template(self, template_name: str) -> dict:
         """
         Delete a template by name.

@@ -9,6 +9,7 @@ import contextvars
 import json
 import logging
 import re
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
@@ -72,9 +73,25 @@ def _get_api() -> MetaAPI:
 def _format_error(e: Exception) -> str:
     """Format an exception for user-friendly display."""
     if isinstance(e, MetaAPIError):
-        msg = str(e)
+        err = (e.raw or {}).get("error", {})
+        if not isinstance(err, dict):
+            err = {}
+
+        # Meta routinely puts "An unknown error occurred" in `message` and the
+        # actual, actionable cause in `error_user_msg`/`error_data` — e.g. a
+        # disabled Template Insights flag arrives as subcode 4182004 with the
+        # real reason only in those fields. Preferring `message` turned an
+        # account-config problem into an unexplained failure, so the specific
+        # field wins and the subcode is kept for lookups.
+        specific = err.get("error_user_msg") or err.get("error_data")
+        if isinstance(specific, dict):
+            specific = specific.get("details") or json.dumps(specific)
+        msg = specific or str(e)
+
         if e.code:
-            msg = f"[Meta Error {e.code}] {msg}"
+            subcode = err.get("error_subcode")
+            tag = f"[Meta Error {e.code}/{subcode}]" if subcode else f"[Meta Error {e.code}]"
+            msg = f"{tag} {msg}"
         return msg
     return str(e)
 
@@ -116,6 +133,71 @@ def _build_template_payload(
     return payload
 
 
+def _utc_midnight_ts(date_str: str) -> int:
+    """Parse a YYYY-MM-DD string into the Unix timestamp of its UTC midnight."""
+    d = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    return int(d.timestamp())
+
+
+def _bucket_alignment(bucket_starts: list[int]) -> dict:
+    """
+    Derive the timezone the analytics buckets are aligned to.
+
+    Meta does not label the timezone in the template_analytics response, so it
+    is read back off the bucket boundaries themselves: a bucket that opens at
+    UTC midnight has a start divisible by 86400. Anything else is a local
+    midnight, and the remainder gives the offset. This is measured rather than
+    assumed because a non-UTC WABA shifts every count across midnight relative
+    to a UTC-day report.
+    """
+    if not bucket_starts:
+        return {"determinable": False, "reason": "no data points returned"}
+
+    remainders = {ts % 86400 for ts in bucket_starts}
+    if len(remainders) > 1:
+        return {
+            "determinable": False,
+            "reason": "data points are not on a consistent day boundary",
+            "observed_offsets_seconds": sorted(remainders),
+        }
+
+    rem = remainders.pop()
+    offset_seconds = (86400 - rem) % 86400
+    # Normalize into the real UTC offset range (-12:00 .. +14:00).
+    if offset_seconds > 14 * 3600:
+        offset_seconds -= 86400
+
+    sign = "+" if offset_seconds >= 0 else "-"
+    mag = abs(offset_seconds)
+    label = f"UTC{sign}{mag // 3600:02d}:{(mag % 3600) // 60:02d}"
+
+    return {
+        "determinable": True,
+        "is_utc": offset_seconds == 0,
+        "utc_offset_seconds": offset_seconds,
+        "bucket_timezone": label,
+    }
+
+
+def _clicked_total(point: dict) -> int | None:
+    """
+    Sum a data point's click counts.
+
+    Meta returns `clicked` as a list of per-button objects, not a scalar, and
+    omits the key entirely when the metric was not requested or the template
+    has no trackable buttons. That omission stays None rather than becoming 0,
+    so a caller cannot mistake "not measured" for "measured zero".
+    """
+    clicks = point.get("clicked")
+    if clicks is None:
+        return None
+    if isinstance(clicks, (int, float)):
+        return int(clicks)
+    if isinstance(clicks, list):
+        return sum(int(c.get("count", 0)) for c in clicks)
+    return None
+
+
 def _normalize_phone(phone: str) -> str:
     """Normalize a phone number: strip spaces/dashes/+, digits only."""
     cleaned = re.sub(r"[\s\-\(\)+]", "", phone)
@@ -123,7 +205,7 @@ def _normalize_phone(phone: str) -> str:
 
 
 # ═════════════════════════════════════════════════════════════════════
-# TEMPLATE TOOLS (6)
+# TEMPLATE TOOLS (7)
 # ═════════════════════════════════════════════════════════════════════
 
 
@@ -427,6 +509,142 @@ async def check_template_status(
         return json.dumps({
             "error": "Provide either template_name or template_id.",
         }, indent=2)
+
+    except MetaAPIError as e:
+        return json.dumps({"error": _format_error(e)}, indent=2)
+    except Exception as e:
+        return json.dumps({"error": _format_error(e)}, indent=2)
+
+
+@mcp.tool()
+async def get_template_analytics(
+    template_ids: list[str] | str,
+    start_date: str,
+    end_date: str,
+    granularity: str = "DAILY",
+    metric_types: list[str] | None = None,
+) -> str:
+    """
+    Get delivery metrics (sent, delivered, read, clicked) for templates.
+
+    Requires Template Insights to be enabled on the WABA. When it is off,
+    Meta rejects the call with subcode 4182004; check the WABA's
+    `is_enabled_for_insights` field and enable it in WhatsApp Manager.
+
+    Both dates are inclusive and are interpreted as UTC calendar days. Meta
+    buckets this data in the WABA's own analytics timezone, so the response
+    includes a `bucket_alignment` block reporting the timezone actually
+    observed — check `bucket_alignment.is_utc` before reporting these as UTC
+    days, since a non-UTC WABA shifts counts across midnight.
+
+    Args:
+        template_ids: One Meta template ID, or a list of them (max 10)
+        start_date: First day to include, "YYYY-MM-DD"
+        end_date: Last day to include, "YYYY-MM-DD"
+        granularity: DAILY (default) or HOURLY
+        metric_types: Defaults to SENT, DELIVERED, READ, CLICKED
+
+    Returns:
+        JSON with per-bucket rows, the observed bucket timezone, and the
+        WABA timezone Meta has configured.
+    """
+    try:
+        ids = [template_ids] if isinstance(template_ids, str) else list(template_ids)
+        if not ids:
+            return json.dumps({"error": "Provide at least one template_id."}, indent=2)
+
+        try:
+            start_ts = _utc_midnight_ts(start_date)
+            # Meta treats `end` as exclusive, so push to the following midnight
+            # to keep end_date itself in the window.
+            end_dt = datetime.strptime(end_date, "%Y-%m-%d").replace(
+                tzinfo=timezone.utc
+            ) + timedelta(days=1)
+            end_ts = int(end_dt.timestamp())
+        except ValueError as e:
+            return json.dumps(
+                {"error": f"Dates must be YYYY-MM-DD: {e}"}, indent=2
+            )
+
+        if end_ts <= start_ts:
+            return json.dumps(
+                {"error": "end_date must not precede start_date."}, indent=2
+            )
+
+        api = _get_api()
+        result = await api.get_template_analytics(
+            template_ids=ids,
+            start=start_ts,
+            end=end_ts,
+            granularity=granularity,
+            metric_types=metric_types,
+        )
+
+        # Flatten data_points across the response's product_type groupings.
+        rows = []
+        bucket_starts = []
+        for group in result.get("data", []):
+            for point in group.get("data_points", []):
+                bucket_start = point.get("start")
+                if bucket_start is not None:
+                    bucket_starts.append(int(bucket_start))
+                rows.append(
+                    {
+                        "template_id": point.get("template_id"),
+                        "bucket_start_unix": bucket_start,
+                        "bucket_start_utc": (
+                            datetime.fromtimestamp(
+                                int(bucket_start), tz=timezone.utc
+                            ).isoformat().replace("+00:00", "Z")
+                            if bucket_start is not None
+                            else None
+                        ),
+                        "bucket_end_unix": point.get("end"),
+                        "sent": point.get("sent"),
+                        "delivered": point.get("delivered"),
+                        "read": point.get("read"),
+                        "clicked_total": _clicked_total(point),
+                        "clicked_breakdown": point.get("clicked"),
+                        "product_type": group.get("product_type"),
+                    }
+                )
+
+        rows.sort(key=lambda r: (r["bucket_start_unix"] or 0, r["template_id"] or ""))
+
+        # The WABA's configured timezone is reported alongside the measured
+        # alignment; a mismatch between the two is worth surfacing rather than
+        # silently trusting either.
+        waba_timezone_id = None
+        waba_lookup_error = None
+        try:
+            waba = await api.get_waba_info()
+            waba_timezone_id = waba.get("timezone_id")
+        except Exception as e:
+            waba_lookup_error = _format_error(e)
+
+        payload = {
+            "template_ids": ids,
+            "granularity": granularity.upper(),
+            "requested_window_utc": {
+                "start_date": start_date,
+                "end_date": end_date,
+                "start_unix": start_ts,
+                "end_unix_exclusive": end_ts,
+            },
+            "bucket_alignment": _bucket_alignment(bucket_starts),
+            "waba_timezone_id": waba_timezone_id,
+            "bucket_count": len(rows),
+            "data_points": rows,
+        }
+        if waba_lookup_error:
+            payload["waba_timezone_lookup_error"] = waba_lookup_error
+        if not rows:
+            payload["note"] = (
+                "Meta returned no data points for this window. This is not the "
+                "same as zeros — days with no activity are omitted entirely."
+            )
+
+        return json.dumps(payload, indent=2)
 
     except MetaAPIError as e:
         return json.dumps({"error": _format_error(e)}, indent=2)
