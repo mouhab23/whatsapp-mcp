@@ -199,23 +199,31 @@ class MetaAPI:
     async def get_template_analytics(
         self,
         template_ids: list[str],
-        start: int,
-        end: int,
+        start: int | str,
+        end: int | str,
         granularity: str = "DAILY",
         metric_types: list[str] | None = None,
+        use_waba_timezone: bool = False,
     ) -> dict:
         """
         Get per-template delivery metrics.
 
         GET /{waba_id}/template_analytics
 
-        `start` and `end` are Unix timestamps in seconds; `end` is exclusive.
-        Meta aligns the returned buckets to the WABA's own analytics timezone,
-        NOT to the boundaries passed here, so a caller that reports UTC days
-        must check each data point's own `start` before trusting its date.
-        `get_waba_info` returns the configured `timezone_id`.
+        Buckets are UTC days by default: Meta snaps a `start` that is not on
+        00:00 UTC back to that day's midnight. Passing
+        `use_waba_timezone=True` switches bucketing to the WABA's own
+        timezone and then requires `start`/`end` as "YYYY-MM-DD" strings
+        instead of Unix timestamps. The response echoes the account's
+        `waba_timezone` as an IANA name either way.
 
-        Returns {data: [{granularity, product_type, data_points: [...]}], ...}
+        Meta's lookback here is 90 days, and read/click counts are only
+        retained for 7 days after a message is sent — past that they reset to
+        zero rather than going absent, so an older backfill reads as real
+        zeroes.
+
+        Returns {data: [{waba_timezone, granularity, product_type,
+        data_points: [...]}], ...}
         """
         url = f"{self._base}{self.waba_id}/template_analytics"
         metrics = metric_types or ["SENT", "DELIVERED", "READ", "CLICKED"]
@@ -231,6 +239,8 @@ class MetaAPI:
             "metric_types": "[" + ",".join(f"'{m.upper()}'" for m in metrics) + "]",
             "template_ids": "[" + ",".join(f"'{t}'" for t in template_ids) + "]",
         }
+        if use_waba_timezone:
+            params["use_waba_timezone"] = "true"
 
         logger.info(
             f"Fetching template analytics: templates={template_ids}, "

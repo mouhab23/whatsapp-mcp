@@ -14,6 +14,7 @@ from whatsapp_mcp.server import (
     _format_error,
     _normalize_components,
     _normalize_phone,
+    _read_click_decay_cutoff,
     _utc_midnight_ts,
     mcp,
 )
@@ -202,3 +203,26 @@ class TestErrorFormatting:
 
     def test_non_meta_exception_passthrough(self):
         assert _format_error(ValueError("plain")) == "plain"
+
+
+class TestReadClickDecay:
+    """Meta zeroes read/click counters after 7 days; the cutoff must be exact."""
+
+    def test_cutoff_is_seven_days_before_today_utc_midnight(self):
+        now = _utc_midnight_ts("2026-09-17") + 12 * 3600  # midday
+        cutoff = _read_click_decay_cutoff(now)
+        assert cutoff == _utc_midnight_ts("2026-09-10")
+
+    def test_cutoff_is_midnight_aligned(self):
+        now = _utc_midnight_ts("2026-09-17") + 23 * 3600 + 3599
+        assert _read_click_decay_cutoff(now) % 86400 == 0
+
+    def test_yesterday_is_inside_the_live_window(self):
+        now = _utc_midnight_ts("2026-09-17") + 7 * 3600
+        assert _utc_midnight_ts("2026-09-16") >= _read_click_decay_cutoff(now)
+
+    def test_backfill_start_is_outside_the_live_window(self):
+        """The requested 2026-09-16 backfill start is fine; older is not."""
+        now = _utc_midnight_ts("2026-09-17") + 7 * 3600
+        cutoff = _read_click_decay_cutoff(now)
+        assert _utc_midnight_ts("2026-09-01") < cutoff

@@ -20,7 +20,7 @@ Manage WhatsApp Business templates and send messages from **Claude, ChatGPT, Cur
 | `list_templates` | List templates with optional filters (status, category, name) |
 | `get_template_detail` | Get full details of a template by ID |
 | `check_template_status` | Quick status check for a template |
-| `get_template_analytics` | Daily sent/delivered/read/clicked per template, with the bucket timezone Meta actually used |
+| `get_template_analytics` | Daily sent/delivered/read/clicked per template, UTC-bucketed, with the read/click retention window flagged |
 | `delete_template` | Delete a template by name |
 | `send_template_message` | Send an approved template to a phone number |
 | `send_bulk_template_messages` | Send an approved template to multiple phone numbers |

@@ -289,3 +289,36 @@ class TestTemplateAnalytics:
         assert "v24.0/123456" in captured["url"]
         assert "timezone_id" in captured["params"]["fields"]
         assert result["timezone_id"] == "1"
+
+    @pytest.mark.asyncio
+    async def test_use_waba_timezone_passes_flag_and_date_strings(self, api):
+        captured = {}
+
+        async def mock_handler(request: httpx.Request):
+            captured["params"] = dict(request.url.params)
+            return httpx.Response(200, json={"data": []})
+
+        api._client = httpx.AsyncClient(transport=httpx.MockTransport(mock_handler))
+        await api.get_template_analytics(
+            template_ids=["x"],
+            start="2026-09-16",
+            end="2026-09-17",
+            use_waba_timezone=True,
+        )
+
+        assert captured["params"]["use_waba_timezone"] == "true"
+        assert captured["params"]["start"] == "2026-09-16"
+
+    @pytest.mark.asyncio
+    async def test_utc_mode_omits_the_timezone_flag(self, api):
+        """Absent means UTC; sending false could be read as an opt-in."""
+        captured = {}
+
+        async def mock_handler(request: httpx.Request):
+            captured["params"] = dict(request.url.params)
+            return httpx.Response(200, json={"data": []})
+
+        api._client = httpx.AsyncClient(transport=httpx.MockTransport(mock_handler))
+        await api.get_template_analytics(template_ids=["x"], start=1, end=2)
+
+        assert "use_waba_timezone" not in captured["params"]

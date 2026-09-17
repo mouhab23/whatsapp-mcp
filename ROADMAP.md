@@ -9,7 +9,7 @@
 - [x] `get_template_analytics` — daily delivery metrics, timezone-aware buckets
 - [x] Pydantic payload validation with friendly errors
 - [x] Claude Desktop, Cursor, VS Code Copilot support
-- [x] 69 tests passing
+- [x] 75 tests passing
 
 ## v0.2.0 — Session Messaging & Contacts
 

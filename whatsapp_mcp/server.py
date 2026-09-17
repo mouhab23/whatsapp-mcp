@@ -179,6 +179,19 @@ def _bucket_alignment(bucket_starts: list[int]) -> dict:
     }
 
 
+def _read_click_decay_cutoff(now_ts: int) -> int:
+    """
+    Unix timestamp of the oldest UTC day whose read/click counts are still live.
+
+    Meta retains read and click events for only 7 days after a message is
+    sent, and past that it resets those counters to zero rather than dropping
+    them. A backfill reaching further back therefore returns real-looking
+    zeroes, so callers are warned rather than left to load them.
+    """
+    today_midnight = (now_ts // 86400) * 86400
+    return today_midnight - 7 * 86400
+
+
 def _clicked_total(point: dict) -> int | None:
     """
     Sum a data point's click counts.
@@ -523,19 +536,26 @@ async def get_template_analytics(
     end_date: str,
     granularity: str = "DAILY",
     metric_types: list[str] | None = None,
+    use_waba_timezone: bool = False,
 ) -> str:
     """
     Get delivery metrics (sent, delivered, read, clicked) for templates.
 
     Requires Template Insights to be enabled on the WABA. When it is off,
     Meta rejects the call with subcode 4182004; check the WABA's
-    `is_enabled_for_insights` field and enable it in WhatsApp Manager.
+    `is_enabled_for_insights` field. Enabling is irreversible.
 
-    Both dates are inclusive and are interpreted as UTC calendar days. Meta
-    buckets this data in the WABA's own analytics timezone, so the response
-    includes a `bucket_alignment` block reporting the timezone actually
-    observed — check `bucket_alignment.is_utc` before reporting these as UTC
-    days, since a non-UTC WABA shifts counts across midnight.
+    Both dates are inclusive. Buckets are UTC days unless
+    `use_waba_timezone=True`, which switches them to the account's local
+    timezone — leave it off to report UTC days. The response reports the
+    timezone three ways: Meta's own `waba_timezone`, the WABA's configured
+    `timezone_id`, and a `bucket_alignment` block measured off the returned
+    bucket boundaries, so a silent shift across midnight is visible rather
+    than assumed.
+
+    Meta's lookback is 90 days. Read and click counts survive only 7 days
+    from send and then reset to zero, so any older day is flagged in
+    `read_click_reliability` — those zeroes are not trustworthy.
 
     Args:
         template_ids: One Meta template ID, or a list of them (max 10)
@@ -543,10 +563,11 @@ async def get_template_analytics(
         end_date: Last day to include, "YYYY-MM-DD"
         granularity: DAILY (default) or HOURLY
         metric_types: Defaults to SENT, DELIVERED, READ, CLICKED
+        use_waba_timezone: Bucket by the account's timezone instead of UTC
 
     Returns:
-        JSON with per-bucket rows, the observed bucket timezone, and the
-        WABA timezone Meta has configured.
+        JSON with per-bucket rows, the bucket timezone from every available
+        source, and a read/click reliability warning where it applies.
     """
     try:
         ids = [template_ids] if isinstance(template_ids, str) else list(template_ids)
@@ -572,18 +593,23 @@ async def get_template_analytics(
             )
 
         api = _get_api()
+        # In WABA-timezone mode Meta requires date strings, not timestamps.
         result = await api.get_template_analytics(
             template_ids=ids,
-            start=start_ts,
-            end=end_ts,
+            start=start_date if use_waba_timezone else start_ts,
+            end=end_date if use_waba_timezone else end_ts,
             granularity=granularity,
             metric_types=metric_types,
+            use_waba_timezone=use_waba_timezone,
         )
 
         # Flatten data_points across the response's product_type groupings.
         rows = []
         bucket_starts = []
+        reported_timezones = set()
         for group in result.get("data", []):
+            if group.get("waba_timezone"):
+                reported_timezones.add(group["waba_timezone"])
             for point in group.get("data_points", []):
                 bucket_start = point.get("start")
                 if bucket_start is not None:
@@ -632,10 +658,36 @@ async def get_template_analytics(
                 "end_unix_exclusive": end_ts,
             },
             "bucket_alignment": _bucket_alignment(bucket_starts),
+            "bucketed_by": "WABA_TIMEZONE" if use_waba_timezone else "UTC",
+            "waba_timezone_reported_by_meta": (
+                sorted(reported_timezones) if reported_timezones else None
+            ),
             "waba_timezone_id": waba_timezone_id,
             "bucket_count": len(rows),
             "data_points": rows,
         }
+
+        # Read/click counters older than 7 days have reset to zero upstream.
+        cutoff = _read_click_decay_cutoff(int(datetime.now(tz=timezone.utc).timestamp()))
+        decayed = [
+            r["bucket_start_utc"]
+            for r in rows
+            if (r["bucket_start_unix"] or 0) < cutoff
+        ]
+        if decayed or start_ts < cutoff:
+            payload["read_click_reliability"] = {
+                "warning": (
+                    "Meta retains read and click events for 7 days after send, "
+                    "then resets those counters to zero. `read` and "
+                    "`clicked_total` for the days listed are not trustworthy "
+                    "and must not be loaded as real zeroes."
+                ),
+                "cutoff_utc": datetime.fromtimestamp(cutoff, tz=timezone.utc)
+                .isoformat()
+                .replace("+00:00", "Z"),
+                "affected_buckets": decayed,
+                "sent_delivered_unaffected": True,
+            }
         if waba_lookup_error:
             payload["waba_timezone_lookup_error"] = waba_lookup_error
         if not rows:
